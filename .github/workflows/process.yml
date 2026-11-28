@@ -1,7 +1,7 @@
 name: process
 
 # 앱이 GitHub API로 실행한다. 결과는 data 브랜치 videos/{영상ID}/ 에 저장된다.
-run-name: "${{ inputs.task }} ${{ inputs.video_id }} [${{ inputs.request_id }}]"
+run-name: "${{ inputs.task }} ${{ inputs.target }} ${{ inputs.video_id }} [${{ inputs.request_id }}]"
 
 on:
   workflow_dispatch:
@@ -13,7 +13,11 @@ on:
         description: transcript / summary / instructions
         required: true
         type: choice
-        options: [transcript, summary, instructions, prompt]
+        options: [transcript, summary, instructions, prompt, translate]
+      target:
+        description: translate 작업의 대상 (transcript / summary / instructions)
+        required: false
+        default: ""
       url:
         description: 원본 영상 주소 (유튜브 외 영상)
         required: false
@@ -31,7 +35,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: process-${{ inputs.video_id }}-${{ inputs.task }}
+  group: process-${{ inputs.video_id }}-${{ inputs.task }}-${{ inputs.target }}
   cancel-in-progress: false
 
 jobs:
@@ -70,6 +74,7 @@ jobs:
           GEMINI_PROMPT_MODELS: ${{ vars.GEMINI_PROMPT_MODELS }}
           YTDLP_COOKIES: ${{ secrets.YTDLP_COOKIES }}
           TASK: ${{ inputs.task }}
+          TARGET: ${{ inputs.target }}
           REQUEST_ID: ${{ inputs.request_id }}
           LANGUAGE: ${{ inputs.language }}
           GEMINI_MODELS: ${{ vars.GEMINI_MODELS }}
@@ -92,7 +97,7 @@ jobs:
         run: |
           git add -A
           git diff --cached --quiet && exit 0
-          git commit -q -m "${{ inputs.task }}: ${{ inputs.video_id }}"
+          git commit -q -m "${{ inputs.task }} ${{ inputs.target }}: ${{ inputs.video_id }}"
           for i in 1 2 3 4 5; do
             if git fetch -q origin data 2>/dev/null; then
               # 동시에 다른 영상이 저장한 경우: 내 변경을 우선해 다시 올림

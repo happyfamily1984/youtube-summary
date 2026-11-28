@@ -13,6 +13,7 @@ import com.happyfamily.ytsummary.data.Store
 import com.happyfamily.ytsummary.data.Task
 import com.happyfamily.ytsummary.data.VideoItem
 import com.happyfamily.ytsummary.data.YouTube
+import com.happyfamily.ytsummary.data.isKorean
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -113,6 +114,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             saveResult(id, task, text)
                             pushTranscript(id, text, s)
                             toast("대본을 추출했습니다")
+                            autoTranslate(id, task, text)
                             return@launch
                         }
                     }
@@ -175,27 +177,42 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** GitHub Actions(시크릿의 Gemini 키)로 처리하고 결과가 저장소에 올라올 때까지 기다린다 */
     private suspend fun remote(id: String, task: Task, regenerate: Boolean) {
+        val text = remoteJob(id, task.key, "", "videos/$id/${task.file}", "error-${task.key}.json",
+            regenerate, "${task.label} 만드는 중") { setRunning(id, task, it) }
+        saveResult(id, task, text, remote = true)
+        val gh = GitHub(_state.value.settings)
+        if (task != Task.TRANSCRIPT) refreshTranscriptFlag(gh, id)
+        refreshMeta(gh, id)
+        loadKeyStatus()
+        if (needsKo(task, text)) translate(id, task, regenerate)
+    }
+
+    /** 실행 요청 → 결과 파일이 바뀔 때까지 대기 → 내용 반환 */
+    private suspend fun remoteJob(
+        id: String, taskKey: String, target: String, path: String, errName: String,
+        regenerate: Boolean, label: String, progress: (String) -> Unit,
+    ): String {
         val s = _state.value.settings
         if (!s.connected) throw IllegalStateException("설정에서 GitHub 토큰을 먼저 입력하세요")
         val gh = GitHub(s)
-        val path = "videos/$id/${task.file}"
-        val errPath = "videos/$id/error-${task.key}.json"
+        val errPath = "videos/$id/$errName"
 
         gh.ensureDataBranch()
         pushMeta(gh, id)
         val oldSha = gh.fileSha(path)
         if (oldSha != null && !regenerate) {
             // 이미 저장소에 있음 → 내려받기만
-            gh.getFile(path)?.let { saveResult(id, task, it.first, remote = true) }
-            return
+            gh.getFile(path)?.let { return it.first }
         }
 
         val requestId = UUID.randomUUID().toString().take(8)
         try {
-            gh.dispatch(id, store.load(id)?.url.orEmpty(), task, requestId, s.language)
+            gh.dispatch(id, store.load(id)?.url.orEmpty(), taskKey, requestId, s.language, target)
         } catch (e: GitHubException) {
             if (e.code == 404) throw IllegalStateException(
                 "처리 워크플로(process.yml)를 찾지 못했습니다. '${s.workflowRef}' 브랜치에 있는지, 토큰에 Actions 권한이 있는지 확인하세요")
+            if (e.code == 422) throw IllegalStateException(
+                "저장소의 처리 워크플로가 이전 버전입니다. 최신 process.yml을 '${s.workflowRef}' 브랜치에 반영하세요")
             throw e
         }
 
@@ -206,15 +223,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             delay(5_000)
             loop++
             val sec = (System.currentTimeMillis() - start) / 1000
-            setRunning(id, task, "${task.label} 만드는 중… ${sec}초 (GitHub · Gemini)")
+            progress("$label… ${sec}초 (GitHub · Gemini)")
 
             val sha = runCatching { gh.fileSha(path) }.getOrNull()
             if (sha != null && sha != oldSha) {
-                gh.getFile(path)?.let { saveResult(id, task, it.first, remote = true) }
-                if (task != Task.TRANSCRIPT) refreshTranscriptFlag(gh, id)
-                refreshMeta(gh, id)
-                loadKeyStatus()
-                return
+                gh.getFile(path)?.let { return it.first }
             }
             if (loop % 3 == 0) {
                 runCatching { gh.getFile(errPath) }.getOrNull()?.let { (txt, _) ->
@@ -233,6 +246,75 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         throw IllegalStateException("시간이 너무 오래 걸립니다. 잠시 후 보관함에서 확인하세요")
+    }
+
+    // ---------- 한국어 번역 ----------
+
+    /** 번역이 필요한 결과인지: 결과 언어가 한국어이고 내용이 외국어 (프롬프트는 영어 프롬프트가 정상이라 제외) */
+    fun needsKo(task: Task, text: String?) =
+        text != null && task != Task.PROMPT && _state.value.settings.language == "ko" && !isKorean(text)
+
+    private fun autoTranslate(id: String, task: Task, text: String) {
+        if (needsKo(task, text)) translate(id, task)
+    }
+
+    private fun setKoRunning(id: String, t: Task, msg: String?) = _state.update {
+        val k = "$id/${t.key}.ko"
+        it.copy(running = if (msg == null) it.running - k else it.running + (k to Running(msg, it.running[k]?.startedAt ?: System.currentTimeMillis())))
+    }
+
+    /** 외국어 결과를 한국어로 번역 (저장소에 {작업}.ko.md 로 저장) */
+    fun translate(id: String, task: Task, regenerate: Boolean = false) {
+        val k = "$id/${task.key}.ko"
+        if (_state.value.running.containsKey(k)) return
+        val s = _state.value.settings
+        if (!s.connected) return
+        viewModelScope.launch(Dispatchers.IO) {
+            setKoRunning(id, task, "한국어로 번역 준비 중…")
+            try {
+                val item = store.load(id) ?: return@launch
+                // 원문이 저장소에 있어야 번역할 수 있다
+                val original = item.contents[task]
+                if (!item.remote.contains(task) && original != null) {
+                    val gh = GitHub(s)
+                    gh.ensureDataBranch()
+                    pushMeta(gh, id)
+                    gh.putFile("videos/$id/${task.file}", original, "${task.label}: $id")
+                    markRemote(id, task)
+                }
+                val text = remoteJob(id, "translate", task.key, "videos/$id/${task.koFile}",
+                    "error-translate-${task.key}.json", regenerate, "한국어로 번역 중") { setKoRunning(id, task, it) }
+                lock.withLock {
+                    store.saveTranslation(id, task, text)
+                    store.load(id)?.let { store.saveMeta(it.copy(remoteKo = it.remoteKo + task)) }
+                }
+                reload()
+            } catch (e: Exception) {
+                toast("번역 실패: ${e.message}")
+            } finally {
+                setKoRunning(id, task, null)
+            }
+        }
+    }
+
+    /** 번역본이 저장소에만 있으면 내려받기 */
+    fun ensureKo(id: String, task: Task) {
+        val item = _state.value.item(id) ?: return
+        if (item.translations.containsKey(task) || !item.remoteKo.contains(task)) return
+        val key = "$id/${task.key}.ko"
+        if (key in _state.value.loading) return
+        _state.update { it.copy(loading = it.loading + key) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                gh().getFile("videos/$id/${task.koFile}")?.let { (t, _) ->
+                    lock.withLock { store.saveTranslation(id, task, t) }
+                    reload()
+                }
+            } catch (_: Exception) {
+            } finally {
+                _state.update { it.copy(loading = it.loading - key) }
+            }
+        }
     }
 
     /** 처리 서버가 알아낸 제목(인스타·틱톡 등)을 가져온다 */
@@ -291,14 +373,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
                 for ((id, files) in byId) {
                     val remote = Task.entries.filter { it.file in files }.toSet()
+                    val remoteKo = Task.entries.filter { it.koFile in files }.toSet()
                     val local = store.load(id)
                     if (local == null) {
                         val meta = runCatching { gh.getFile("videos/$id/meta.json") }.getOrNull()
                         val base = meta?.let { runCatching { VideoItem.fromMeta(JSONObject(it.first)) }.getOrNull() }
                             ?: VideoItem(id = id)
-                        lock.withLock { store.saveMeta(base.copy(remote = remote)) }
+                        lock.withLock { store.saveMeta(base.copy(remote = remote, remoteKo = remoteKo)) }
                     } else {
-                        var upd = local.copy(remote = remote)
+                        var upd = local.copy(remote = remote, remoteKo = remoteKo)
                         if (local.title.isBlank()) runCatching { gh.getFile("videos/$id/meta.json") }.getOrNull()?.let { (t, _) ->
                             runCatching { JSONObject(t) }.getOrNull()?.let { o ->
                                 upd = upd.copy(title = o.optString("title"), channel = o.optString("channel"))

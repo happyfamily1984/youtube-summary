@@ -24,6 +24,8 @@ DATA = os.environ.get("DATA_DIR", "data")
 VIDEO_ID = os.environ["VIDEO_ID"].strip()
 IS_YT = len(VIDEO_ID) == 11  # 유튜브 ID는 11자, 인스타·틱톡 등은 접두어 ID
 TASK = os.environ["TASK"].strip()
+TARGET = (os.environ.get("TARGET") or "").strip()  # translate 작업의 대상 (transcript/summary/instructions)
+ERR_NAME = f"error-{TASK}" + (f"-{TARGET}" if TASK == "translate" else "") + ".json"
 REQUEST_ID = os.environ.get("REQUEST_ID", "").strip()
 LANG = (os.environ.get("LANGUAGE") or "ko").strip()
 MODELS = [m.strip() for m in (os.environ.get("GEMINI_MODELS") or
@@ -41,7 +43,8 @@ PROMPT_MODELS = [m.strip() for m in (os.environ.get("GEMINI_PROMPT_MODELS") or
 LANG_NAME = {"ko": "한국어", "en": "English"}.get(LANG, LANG)
 
 PROMPTS = {
-    "summary": f"""아래 유튜브 영상 내용을 {LANG_NAME}로 요약하라.
+    "summary": f"""출력 언어: {LANG_NAME}. 원본이 영어 등 외국어여도 반드시 {LANG_NAME}로 번역해서 쓴다.
+아래 유튜브 영상 내용을 {LANG_NAME}로 요약하라.
 
 출력 형식(마크다운):
 ## 한 줄 요약
@@ -59,7 +62,9 @@ PROMPTS = {
 
 규칙: "이 영상은~", 인사말, 메타 설명 없이 바로 내용으로 시작한다. 영상에 없는 내용은 추가하지 않는다.""",
 
-    "instructions": f"""아래 유튜브 영상 내용에서 시청자가 실제로 따라 할 수 있는 지시와 방법만 뽑아라.
+    "instructions": f"""출력 언어: {LANG_NAME}. 원본이 영어 등 외국어여도 반드시 {LANG_NAME}로 번역해서 쓴다.
+메뉴 이름·버튼·명령어처럼 화면에 영어로 보이는 것은 원문을 괄호에 함께 적는다. 예: 내보내기(Export)
+아래 영상 내용에서 시청자가 실제로 따라 할 수 있는 지시와 방법만 뽑아라.
 
 출력 형식(마크다운):
 ### ~하려면
@@ -132,6 +137,39 @@ Negative: 영어로 피해야 할 요소
 - 약 30초마다 새 줄을 시작하고 줄 앞에 [mm:ss] 타임스탬프를 붙인다. (1시간 이상이면 [h:mm:ss])
 - 요약, 설명, 머리말, 맺음말을 붙이지 않는다. 받아쓴 내용만 출력한다.""",
 }
+
+
+TRANSLATE_PROMPT = """다음 글을 자연스러운 한국어로 번역하라.
+- [mm:ss] 타임스탬프, 줄바꿈, 마크다운 구조(#, -, 1.), 숫자와 단위는 그대로 둔다.
+- 사람·제품·프로그램 이름과 메뉴·버튼 이름은 한국어로 쓰고 처음 한 번만 괄호에 원문을 적는다. 예: 파이널 컷(Final Cut)
+- ``` 코드블록 안의 내용은 번역하지 않는다.
+- 설명이나 머리말 없이 번역문만 출력한다.
+
+---- 원문 ----
+"""
+
+
+def is_korean(text):
+    ko = sum(1 for c in text[:4000] if "\uac00" <= c <= "\ud7a3")
+    latin = sum(1 for c in text[:4000] if c.isascii() and c.isalpha())
+    return ko + latin == 0 or ko / (ko + latin) >= 0.3
+
+
+def chunks(text, size=12000):
+    """긴 대본은 빈 줄 기준으로 나눠 번역"""
+    parts, cur = [], ""
+    for para in text.split("\n\n"):
+        if cur and len(cur) + len(para) > size:
+            parts.append(cur)
+            cur = ""
+        cur += para + "\n\n"
+    if cur.strip():
+        parts.append(cur)
+    return parts
+
+
+def translate_ko(g, text):
+    return "\n\n".join(g.generate([{"text": TRANSLATE_PROMPT + c}]).strip() for c in chunks(text))
 
 
 # ---------------- 공통 ----------------
@@ -414,6 +452,17 @@ def upload_file(key, path):
 # ---------------- 실행 ----------------
 
 def main():
+    if TASK == "translate":
+        if TARGET not in ("transcript", "summary", "instructions"):
+            raise RuntimeError(f"번역할 수 없는 대상: {TARGET}")
+        src = read(os.path.join(VDIR, FILES[TARGET]))
+        if not src:
+            raise RuntimeError("번역할 원문이 저장소에 없습니다")
+        write(os.path.join(VDIR, f"{TARGET}.ko.md"), translate_ko(Gemini(), src) + "\n")
+        err = os.path.join(VDIR, ERR_NAME)
+        if os.path.exists(err):
+            os.remove(err)
+        return
     if TASK not in FILES:
         raise RuntimeError(f"알 수 없는 작업: {TASK}")
     info, local_video, duration = None, None, None
@@ -467,9 +516,11 @@ def main():
             out = g.generate([{"text": f"{PROMPTS[TASK]}\n\n영상 제목: {title}\n\n---- 대본 ----\n{transcript}"}])
         else:
             out = g.generate(with_text(video(), f"{PROMPTS[TASK]}\n\n영상 제목: {title}"), long_video=IS_YT)
+        if LANG == "ko" and not is_korean(out):
+            out = translate_ko(g, out)  # 외국어로 나오면 한 번 더 번역
         write(out_path, out + "\n")
 
-    err = os.path.join(VDIR, f"error-{TASK}.json")
+    err = os.path.join(VDIR, ERR_NAME)
     if os.path.exists(err):
         os.remove(err)
 
@@ -479,7 +530,7 @@ if __name__ == "__main__":
         main()
     except Exception as e:
         traceback.print_exc()
-        write(os.path.join(VDIR, f"error-{TASK}.json"), json.dumps(
+        write(os.path.join(VDIR, ERR_NAME), json.dumps(
             {"request_id": REQUEST_ID, "task": TASK, "message": str(e)[:500], "at": now_iso()},
             ensure_ascii=False, indent=2))
         # 오류 파일을 커밋해 앱이 원인을 보여줄 수 있게 정상 종료

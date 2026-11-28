@@ -99,8 +99,29 @@ fun ResultScreen(st: UiState, vm: AppViewModel, id: String, initial: Task, onBac
             }
         }
 
-        val content = item.contents[task]
-        val running = st.running["$id/${task.key}"]
+        val original = item.contents[task]
+        // 외국어 결과는 자동으로 한국어 번역을 보여준다 (원문 보기 가능)
+        val foreign = vm.needsKo(task, original)
+        var showOriginal by rememberSaveable(task) { mutableStateOf(false) }
+        val ko = item.translations[task]
+        val koRunning = st.running["$id/${task.key}.ko"]
+        LaunchedEffect(id, task, foreign, item.remoteKo) {
+            if (foreign) { if (item.hasKo(task)) vm.ensureKo(id, task) else vm.translate(id, task) }
+        }
+        val content = if (foreign && !showOriginal && ko != null) ko else original
+        val running = st.running["$id/${task.key}"] ?: koRunning?.takeIf { !showOriginal && ko == null }
+        if (foreign) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                LangChip("한국어", !showOriginal) { showOriginal = false }
+                LangChip("원문", showOriginal) { showOriginal = true }
+                Spacer(Modifier.weight(1f))
+                if (koRunning != null) Text("번역 중…", fontSize = 12.sp, color = C.brand)
+                else if (ko != null) Text("자동 번역", fontSize = 12.sp, color = C.sub)
+            }
+        }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {
                 content != null -> {
@@ -143,6 +164,16 @@ fun ResultScreen(st: UiState, vm: AppViewModel, id: String, initial: Task, onBac
         text = { Text("Gemini로 새로 만들어 기존 내용을 바꿉니다.") },
         confirmButton = { TextButton(onClick = { confirmRegen = false; vm.run(id, task, regenerate = true) }) { Text("다시 만들기") } },
         dismissButton = { TextButton(onClick = { confirmRegen = false }) { Text("취소") } },
+    )
+}
+
+@Composable
+private fun LangChip(label: String, on: Boolean, onClick: () -> Unit) {
+    Text(
+        label, fontSize = 12.5.sp, fontWeight = if (on) FontWeight.Bold else FontWeight.Medium,
+        color = if (on) Color.White else C.sub,
+        modifier = Modifier.clip(RoundedCornerShape(16.dp)).background(if (on) C.brand else C.surface)
+            .clickable(onClick = onClick).padding(horizontal = 12.dp, vertical = 6.dp),
     )
 }
 

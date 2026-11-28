@@ -9,6 +9,9 @@ enum class Task(val key: String, val label: String, val file: String) {
     INSTRUCTIONS("instructions", "지시문", "instructions.md"),
     PROMPT("prompt", "프롬프트", "prompt.md");
 
+    /** 한국어 번역본 파일 */
+    val koFile get() = "$key.ko.md"
+
     companion object {
         fun fromKey(k: String) = entries.firstOrNull { it.key == k }
     }
@@ -29,7 +32,11 @@ data class VideoItem(
     val contents: Map<Task, String> = emptyMap(),
     /** GitHub 저장소에 존재하는 결과 (내용은 열 때 내려받음) */
     val remote: Set<Task> = emptySet(),
+    /** 외국어 결과의 한국어 번역 (기기 / 저장소) */
+    val translations: Map<Task, String> = emptyMap(),
+    val remoteKo: Set<Task> = emptySet(),
 ) {
+    fun hasKo(t: Task) = translations.containsKey(t) || remoteKo.contains(t)
     /** 유튜브 영상 ID는 정확히 11자, 그 외는 "ig_", "tt_", "v_" 접두어 */
     val isYouTube get() = id.length == 11
     val url get() = if (isYouTube) "https://www.youtube.com/watch?v=$id" else sourceUrl
@@ -61,6 +68,15 @@ data class VideoItem(
             memo = o.optString("memo"),
         )
     }
+}
+
+/** 한글 비율로 한국어 글인지 판단 (타임스탬프·숫자·기호 제외) */
+fun isKorean(text: String): Boolean {
+    var ko = 0; var latin = 0
+    for (c in text.take(4000)) {
+        if (c in '\uAC00'..'\uD7A3') ko++ else if (c in 'a'..'z' || c in 'A'..'Z') latin++
+    }
+    return ko + latin == 0 || ko.toDouble() / (ko + latin) >= 0.3
 }
 
 /** 진행 중인 작업 표시용 */

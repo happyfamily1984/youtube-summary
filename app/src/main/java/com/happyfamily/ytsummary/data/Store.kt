@@ -23,19 +23,29 @@ class Store(context: Context) {
         val contents = Task.entries.mapNotNull { t ->
             File(dir, t.file).takeIf { it.exists() }?.let { t to it.readText() }
         }.toMap()
-        val remoteArr = o.optJSONArray("remote") ?: JSONArray()
-        val remote = (0 until remoteArr.length()).mapNotNull { Task.fromKey(remoteArr.getString(it)) }.toSet()
-        return base.copy(contents = contents, remote = remote)
+        val translations = Task.entries.mapNotNull { t ->
+            File(dir, t.koFile).takeIf { it.exists() }?.let { t to it.readText() }
+        }.toMap()
+        fun tasks(name: String): Set<Task> {
+            val arr = o.optJSONArray(name) ?: JSONArray()
+            return (0 until arr.length()).mapNotNull { Task.fromKey(arr.getString(it)) }.toSet()
+        }
+        return base.copy(contents = contents, remote = tasks("remote"), translations = translations, remoteKo = tasks("remoteKo"))
     }
 
     fun saveMeta(v: VideoItem) {
         val dir = File(root, v.id).apply { mkdirs() }
         val o = v.metaJson().put("remote", JSONArray(v.remote.map { it.key }))
+            .put("remoteKo", JSONArray(v.remoteKo.map { it.key }))
         File(dir, "meta.json").writeText(o.toString())
     }
 
     fun saveContent(id: String, task: Task, text: String) {
         File(File(root, id).apply { mkdirs() }, task.file).writeText(text)
+    }
+
+    fun saveTranslation(id: String, task: Task, text: String) {
+        File(File(root, id).apply { mkdirs() }, task.koFile).writeText(text)
     }
 
     fun delete(id: String) {

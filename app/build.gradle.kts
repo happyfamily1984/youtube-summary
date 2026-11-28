@@ -19,8 +19,8 @@ android {
         applicationId = "com.happyfamily.ytsummary"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.3.0"
+        versionCode = 5
+        versionName = "0.4.0"
     }
 
     // 서명 키(signing/)는 git에 올리지 않는다. 있으면 디버그·릴리스 모두 같은 키로 서명해 덮어쓰기 설치가 되게 한다.
